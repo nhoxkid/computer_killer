@@ -9,3 +9,4 @@ Power Draw: Expect a significant spike in TDP. Ensure your PSU (Power Supply Uni
 
 
 Data Integrity: Because this tool allocates ~90% of available RAM and performs high-frequency XOR/FMA operations, system-wide instability or "blue-screening" is a possible outcome if your hardware has undiagnosed defects.
+P.s:don't blame me if you burnt your computer down 😠
