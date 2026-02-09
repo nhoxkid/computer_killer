@@ -1,0 +1,189 @@
+#include <iostream>
+#include <thread>
+#include <atomic>
+#include <vector>
+#include <cstring>
+#include <cstdlib>
+#include <cstdint>
+#include <chrono>
+#include <cmath>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#include <signal.h>
+#include <sys/mman.h>
+#endif
+
+static const unsigned int HW = std::thread::hardware_concurrency()
+                                ? std::thread::hardware_concurrency() : 4;
+static const unsigned int TOTAL_CPU = HW * 3;
+
+std::atomic<bool> running{true};
+std::atomic<uint64_t> globalAllocMB{0};
+
+#ifndef _WIN32
+void sigHandler(int) { running.store(false); }
+#endif
+
+size_t getAvailRAM() {
+#ifdef _WIN32
+    MEMORYSTATUSEX m; m.dwLength = sizeof(m);
+    GlobalMemoryStatusEx(&m);
+    return (size_t)m.ullAvailPhys;
+#else
+    long p = sysconf(_SC_AVPHYS_PAGES), s = sysconf(_SC_PAGE_SIZE);
+    return (p > 0 && s > 0) ? (size_t)p * s : 4ULL*1024*1024*1024;
+#endif
+}
+
+size_t getTotalRAM() {
+#ifdef _WIN32
+    MEMORYSTATUSEX m; m.dwLength = sizeof(m);
+    GlobalMemoryStatusEx(&m);
+    return (size_t)m.ullTotalPhys;
+#else
+    long p = sysconf(_SC_PHYS_PAGES), s = sysconf(_SC_PAGE_SIZE);
+    return (p > 0 && s > 0) ? (size_t)p * s : 8ULL*1024*1024*1024;
+#endif
+}
+
+void burnThread(int id, size_t myChunkSize) {
+    char* mem = nullptr;
+
+#ifndef _WIN32
+    mem = (char*)mmap(nullptr, myChunkSize,
+                      PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE,
+                      -1, 0);
+    if (mem == MAP_FAILED) mem = nullptr;
+#endif
+
+    if (!mem) {
+        mem = (char*)malloc(myChunkSize);
+        if (!mem) {
+            myChunkSize /= 2;
+            mem = (char*)malloc(myChunkSize);
+            if (!mem) {
+                myChunkSize /= 2;
+                mem = (char*)malloc(myChunkSize);
+            }
+        }
+        if (mem) {
+            for (size_t i = 0; i < myChunkSize; i += 4096) {
+                *reinterpret_cast<volatile uint64_t*>(mem + i) = i ^ 0xBADC0FFEE0DDF00DULL;
+            }
+        }
+    }
+
+    size_t actualMB = mem ? (myChunkSize / (1024*1024)) : 0;
+    globalAllocMB.fetch_add(actualMB, std::memory_order_relaxed);
+
+    double a = 1.1 + id * 0.017;
+    double b = 2.2 + id * 0.013;
+    double c = 3.3 + id * 0.019;
+    uint64_t rng = 0x123456789ABCDEF0ULL ^ (uint64_t)id;
+
+    while (running.load(std::memory_order_relaxed)) {
+        for (int i = 0; i < 5000000; ++i) {
+            a = std::sin(a * 1.0001) * std::cos(b * 1.0002) + std::tan(c * 0.00001);
+            b = std::sqrt(std::fabs(a * c)) + std::log(std::fabs(b) + 1.0);
+            c = std::exp(std::fmod(std::fabs(a), 8.0) * 0.01) + std::atan2(b, a);
+            rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+            a += (double)(rng & 0xFFF) * 1e-9;
+        }
+
+        if (mem && myChunkSize > 0) {
+            for (size_t off = 0; off < myChunkSize; off += 64) {
+                volatile uint64_t* p = reinterpret_cast<volatile uint64_t*>(mem + off);
+                *p = *p ^ rng;
+            }
+            size_t slots = myChunkSize / 64;
+            size_t idx = rng % slots;
+            size_t hops = slots > 1000000 ? 1000000 : slots;
+            for (size_t i = 0; i < hops; ++i) {
+                idx = (idx * 2654435761ULL + 1) % slots;
+                volatile char* p = reinterpret_cast<volatile char*>(mem + idx * 64);
+                *p = *p ^ 0x55;
+            }
+            for (size_t off = myChunkSize - 64; off > 0; off -= 64) {
+                volatile uint64_t* p = reinterpret_cast<volatile uint64_t*>(mem + off);
+                *p = *p + 1;
+            }
+        }
+    }
+
+    if (mem) {
+#ifndef _WIN32
+        munmap(mem, myChunkSize);
+#else
+        free(mem);
+#endif
+    }
+
+    volatile double sink = a + b + c;
+    (void)sink;
+}
+
+void pureSpinner(int id) {
+    double x = 1.0 + id * 0.0031;
+    double y = 2.0 + id * 0.0037;
+    uint64_t z = (uint64_t)id * 999999937ULL;
+
+    while (running.load(std::memory_order_relaxed)) {
+        for (int i = 0; i < 20000000; ++i) {
+            x = std::sin(x) + std::cos(y);
+            y = std::sqrt(std::fabs(x * y + 1.0)) + std::log(std::fabs(x) + 1.0);
+            z = z * 6364136223846793005ULL + id;
+            x += (double)(z & 0xFF) * 1e-10;
+        }
+    }
+    volatile double sink = x + y; (void)sink;
+}
+
+void statusPrinter() {
+    auto t0 = std::chrono::steady_clock::now();
+    size_t totalMB = getTotalRAM() / (1024*1024);
+    while (running.load(std::memory_order_relaxed)) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+}
+
+#ifndef _WIN32
+void lowerOomScore() {
+    FILE* f = fopen("/proc/self/oom_score_adj", "w");
+    if (f) {
+        fprintf(f, "-1000");
+        fclose(f);
+    }
+}
+#endif
+
+int main() {
+#ifndef _WIN32
+    signal(SIGINT, sigHandler);
+    signal(SIGTERM, sigHandler);
+    lowerOomScore();
+#endif
+
+    size_t avail = getAvailRAM();
+    size_t total = getTotalRAM();
+    size_t ramTarget = (size_t)(avail * 0.90);
+    size_t perThread = ramTarget / TOTAL_CPU;
+    perThread = (perThread / (4*1024*1024)) * (4*1024*1024);
+    if (perThread < 4*1024*1024) perThread = 4*1024*1024;
+
+    std::vector<std::thread> threads;
+
+    for (unsigned i = 0; i < TOTAL_CPU; ++i)
+        threads.emplace_back(burnThread, i, perThread);
+
+    for (unsigned i = 0; i < HW; ++i)
+        threads.emplace_back(pureSpinner, i);
+
+    threads.emplace_back(statusPrinter);
+
+    for (auto& t : threads) t.join();
+    return 0;
+}
